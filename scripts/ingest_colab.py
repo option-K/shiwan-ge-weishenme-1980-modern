@@ -7,7 +7,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import shutil
+import sys
+import tempfile
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
@@ -15,6 +19,10 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent.parent
 BASE_DIR = ROOT / "work" / "base"
 COLAB_DIR = ROOT / "work" / "colab_outputs"
+OVERRIDES_DIR = ROOT / "overrides"
+
+sys.path.insert(0, str(ROOT / "scripts"))
+from prepare_base import map_old_to_new_animal2  # noqa: E402
 
 VOL_ORDER_REMAINING = [
     "动物_2",
@@ -43,12 +51,50 @@ ORTHOGRAPHY_1980_PAIRS = [
 ]
 
 SUSPICIOUS_TITLE_RE = re.compile(
-    r"[a-zA-Z□■◆●▲△|⋯…`~]|^光什么|(?<!“)”|“(?!.*”)"
+    r"[□■◆●▲△|｜⋯`~キ]|^光什么|(?:[\u4e00-\u9fff][vIO]|[vIO][\u4e00-\u9fff])"
 )
+
+QUOTE_NORMALIZE_MAP = {
+    "“": '"',
+    "”": '"',
+    "‘": "'",
+    "’": "'",
+    "'": "'",
+    '"': '"',
+}
+
+SINGLE_CHAR_ORTHOGRAPHY = {
+    ("象", "像"),
+    ("粘", "黏"),
+    ("迭", "叠"),
+}
+
+CONTEXT_CHAR_ORTHOGRAPHY = {
+    ("末", "么"): ("那末", "那么", -1),
+    ("它", "他"): ("其它", "其他", -1),
+    ("作", "做"): ("作窝", "做窝", 0),
+}
+
+
+def has_unbalanced_quotes(text: str) -> bool:
+    """Return True if curly double quotes in text are unpaired or misordered."""
+    depth = 0
+    for ch in text or "":
+        if ch == "“":
+            depth += 1
+        elif ch == "”":
+            depth -= 1
+            if depth < 0:
+                return True
+    return depth != 0
 
 
 def normalize_title(s: str) -> str:
     return re.sub(r"[\s，。！？；：、“”‘’\"'（）()《》〈〉—…⋯·．\-\?\!\.,]", "", s or "")
+
+
+def _is_quote_pair(a: str, b: str) -> bool:
+    return a in QUOTE_NORMALIZE_MAP and b in QUOTE_NORMALIZE_MAP and QUOTE_NORMALIZE_MAP[a] == QUOTE_NORMALIZE_MAP[b]
 
 
 def is_1980_orthography_false_positive(frm: str, to: str, why: str = "") -> tuple[bool, str]:
@@ -57,36 +103,65 @@ def is_1980_orthography_false_positive(frm: str, to: str, why: str = "") -> tupl
         return True, "empty_or_noop"
 
     # Single-character dangerous global replacements (would corrupt 大象/气象/现象/粘膜 etc.)
-    if frm in {"象", "粘", "迭"} and to in {"像", "黏", "叠"}:
+    if (frm, to) in SINGLE_CHAR_ORTHOGRAPHY:
         return True, f"single_char_1980_{frm}_to_{to}"
 
-    # Pure 1980-to-modern orthography replacement (one or multiple pairs combined)
-    transformed = frm
-    for old_ch, new_ch in ORTHOGRAPHY_1980_PAIRS:
-        if old_ch in transformed and new_ch in to:
-            transformed = transformed.replace(old_ch, new_ch)
-    if transformed == to:
-        return True, "pure_1980_orthography"
+    # Inspect exact character-level diff hunks so genuine typos in the same span are never dropped
+    # and legitimate words like 大象/气象 alongside 好象->好像 never mask the false positive.
+    sm = SequenceMatcher(None, frm, to, autojunk=False)
+    had_orthography = False
+    had_quote_only = False
 
-    # Also catch when difference is ONLY '象'->'像' plus minor quote style or '和'->'与'
-    if "象" in frm and "像" in to:
-        frm_norm = frm.replace("象", "像").replace("“", "'").replace("”", "'").replace("‘", "'").replace("’", "'")
-        to_norm = to.replace("“", "'").replace("”", "'").replace("‘", "'").replace("’", "'")
-        if frm_norm == to_norm:
-            return True, "xiang_to_xiang_quote_only"
-        # If why explicitly says 象->像 and there is no other OCR typo
-        if ("“象”改为“像”" in why or "象改为像" in why) and SequenceMatcher(None, frm_norm, to_norm).ratio() > 0.92:
-            return True, "xiang_to_xiang_stylistic"
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            continue
+        seg_old = frm[i1:i2]
+        seg_new = to[j1:j2]
 
-    return False, ""
+        # Exact phrase-level orthography hunk
+        if (seg_old, seg_new) in ORTHOGRAPHY_1980_PAIRS:
+            had_orthography = True
+            continue
+
+        if tag != "replace" or len(seg_old) != len(seg_new):
+            return False, ""
+
+        for off, (ch_old, ch_new) in enumerate(zip(seg_old, seg_new)):
+            if ch_old == ch_new:
+                continue
+            if (ch_old, ch_new) in SINGLE_CHAR_ORTHOGRAPHY:
+                had_orthography = True
+                continue
+            ctx = CONTEXT_CHAR_ORTHOGRAPHY.get((ch_old, ch_new))
+            if ctx is not None:
+                exp_old, exp_new, rel = ctx
+                pos_old = i1 + off + rel
+                pos_new = j1 + off + rel
+                if (
+                    pos_old >= 0
+                    and pos_new >= 0
+                    and frm[pos_old : pos_old + len(exp_old)] == exp_old
+                    and to[pos_new : pos_new + len(exp_new)] == exp_new
+                ):
+                    had_orthography = True
+                    continue
+            if _is_quote_pair(ch_old, ch_new):
+                had_quote_only = True
+                continue
+            return False, ""
+
+    if not had_orthography:
+        return False, ""
+    if had_quote_only and "象" in frm and "像" in to:
+        return True, "xiang_to_xiang_quote_only"
+    return True, "pure_1980_orthography"
 
 
 def filter_text_fixes(
     raw_fixes: list[dict[str, Any]],
     paras: list[str],
 ) -> tuple[list[dict[str, str]], list[dict[str, Any]]]:
-    """Filter out 1980-orthography false positives and non-matching 'from' strings."""
-    joined = "\n".join(paras)
+    """Filter out 1980-orthography false positives, cross-paragraph mismatches, and duplicate 'from' strings."""
     kept: list[dict[str, str]] = []
     dropped: list[dict[str, Any]] = []
     seen_from: set[str] = set()
@@ -107,11 +182,13 @@ def filter_text_fixes(
             dropped.append({"from": frm, "to": to, "why": why, "drop_reason": fp_reason})
             continue
 
-        if frm not in joined:
+        # Must match within an individual paragraph (build_dataset applies fixes per-paragraph)
+        if not any(frm in p for p in paras):
             dropped.append({"from": frm, "to": to, "why": why, "drop_reason": "not_found_in_base_paras"})
             continue
 
         if frm in seen_from:
+            dropped.append({"from": frm, "to": to, "why": why, "drop_reason": "duplicate_from"})
             continue
         seen_from.add(frm)
         kept.append({"from": frm, "to": to, "why": why})
@@ -154,8 +231,8 @@ def detect_structural_anomalies(vol: dict[str, Any]) -> list[dict[str, Any]]:
                 }
             )
 
-        # 2. Suspicious title characters / unmatched quotes
-        if SUSPICIOUS_TITLE_RE.search(title) or (title.count("“") != title.count("”")):
+        # 2. Suspicious title characters / unbalanced quotes
+        if SUSPICIOUS_TITLE_RE.search(title) or has_unbalanced_quotes(title):
             anomalies.append(
                 {
                     "type": "suspicious_title_ocr",
@@ -245,13 +322,15 @@ def build_audit_report(colab_dir: Path) -> tuple[dict[str, Any], str]:
         kept_tx_cnt = 0
         fp_1980_cnt = 0
         nomatch_cnt = 0
+        dup_cnt = 0
         cap_cnt = 0
 
+        new_to_old = load_vol_new_to_old(vc)
         ocr_articles = (ocr_obj or {}).get("articles", [])
         ocr_by_n_map = {int(r["n"]): r for r in ocr_articles}
         for art in vol["articles"]:
             n = int(art["n"])
-            rec, _ = match_colab_record(art, ocr_by_n_map, ocr_articles)
+            rec, _ = match_colab_record(art, ocr_by_n_map, ocr_articles, new_to_old=new_to_old)
             if not rec:
                 continue
             paras = art.get("paras", [])
@@ -263,9 +342,12 @@ def build_audit_report(colab_dir: Path) -> tuple[dict[str, Any], str]:
             kept, dropped = filter_text_fixes(rfixes, paras)
             kept_tx_cnt += len(kept)
             for d in dropped:
-                if d["drop_reason"] == "not_found_in_base_paras":
+                reason = d["drop_reason"]
+                if reason == "not_found_in_base_paras":
                     nomatch_cnt += 1
-                elif d["drop_reason"] != "empty_or_noop":
+                elif reason == "duplicate_from":
+                    dup_cnt += 1
+                elif reason != "empty_or_noop":
                     fp_1980_cnt += 1
 
         draft_status = "—"
@@ -353,35 +435,76 @@ def build_audit_report(colab_dir: Path) -> tuple[dict[str, Any], str]:
     return report_json, "\n".join(md_lines)
 
 
+def load_old_to_new_by_vol() -> dict[str, dict[int, int]]:
+    """Load old_n -> new_n maps for all volumes that renumbered articles."""
+    mapping: dict[str, dict[int, int]] = {
+        "动物_1": {i: i for i in range(1, 145)},
+        "动物_2": {i: map_old_to_new_animal2(i) for i in range(1, 142)},
+    }
+    if OVERRIDES_DIR.exists():
+        for ov_path in sorted(OVERRIDES_DIR.glob("*.json")):
+            ov = json.loads(ov_path.read_text(encoding="utf-8"))
+            mapping[ov_path.stem] = {int(k): int(v) for k, v in ov.get("old_to_new", {}).items()}
+    return mapping
+
+
+def load_vol_new_to_old(vol_code: str) -> dict[int, int] | None:
+    o2n = load_old_to_new_by_vol().get(vol_code)
+    if not o2n:
+        return None
+    return {new_n: old_n for old_n, new_n in o2n.items()}
+
+
 def match_colab_record(
     art: dict[str, Any],
     records_by_n: dict[int, dict[str, Any]],
     records_list: list[dict[str, Any]],
+    new_to_old: dict[int, int] | None = None,
 ) -> tuple[dict[str, Any] | None, int | None]:
     """Match a base article to its Colab ocr_cleaned/draft record even if article numbers shifted."""
+    if not records_list:
+        return None, None
     n = int(art["n"])
-    art_norm = normalize_title(art["title"])
 
-    # Fast exact/high-similarity match on same n
+    # When Colab ran on the pre-override base (counts/max-n match old_to_new), map deterministically.
+    if new_to_old:
+        max_old = max(new_to_old.values(), default=0)
+        max_rec = max(records_by_n.keys(), default=0)
+        if len(records_list) <= len(new_to_old) and max_rec <= max_old:
+            old_n = new_to_old.get(n)
+            if old_n is None:
+                return None, None
+            rec = records_by_n.get(old_n)
+            return (rec, old_n) if rec is not None else (None, None)
+
     direct = records_by_n.get(n)
-    if direct:
-        dt = direct.get("title") or ""
-        if not dt or SequenceMatcher(None, art_norm, normalize_title(dt)).ratio() >= 0.65:
-            return direct, n
+    if direct and not any((r.get("title") or "").strip() for r in records_list):
+        return direct, n
 
-    # Fallback: best normalized title match across all records in that volume
+    art_norms = []
+    for key in ("title", "raw_title"):
+        norm = normalize_title(art.get(key) or "")
+        if norm and norm not in art_norms:
+            art_norms.append(norm)
+    if not art_norms:
+        return (direct, n) if direct else (None, None)
+
+    # Evaluate every record globally (never short-circuit on a mediocre same-n match)
     best_rec = None
-    best_score = 0.0
+    best_key: tuple[float, int, int] = (-1.0, 0, -10**9)
     for rec in records_list:
         dt = rec.get("title") or ""
         if not dt:
             continue
-        score = SequenceMatcher(None, art_norm, normalize_title(dt)).ratio()
-        if score > best_score:
-            best_score = score
+        dnorm = normalize_title(dt)
+        score = max(SequenceMatcher(None, an, dnorm).ratio() for an in art_norms)
+        rec_n = int(rec["n"])
+        rank = (round(score, 6), 1 if rec_n == n else 0, -abs(rec_n - n))
+        if rank > best_key:
+            best_key = rank
             best_rec = rec
 
-    if best_rec is not None and best_score >= 0.62:
+    if best_rec is not None and best_key[0] >= 0.85:
         return best_rec, int(best_rec["n"])
     return None, None
 
@@ -400,28 +523,48 @@ def remap_link_target(
     expected_title: str | None,
     by_key: dict[tuple[str, int], dict],
     by_vol_norm: dict[str, list[tuple[str, dict]]],
+    old_to_new_by_vol: dict[str, dict[int, int]] | None = None,
 ) -> dict[str, Any] | None:
     """Resolve (target_vol, target_n, optional title) against current all_catalog.json, handling renumbered vols."""
     direct = by_key.get((tv, tn))
-    if direct:
-        if not expected_title:
-            return direct
-        if SequenceMatcher(None, normalize_title(expected_title), normalize_title(direct["title"])).ratio() >= 0.60:
-            return direct
+    if not expected_title:
+        return direct
 
-    # Try remapping by normalized title within target volume (e.g., after 动物_2 shifted from 141->145)
-    if expected_title and tv in by_vol_norm:
-        enorm = normalize_title(expected_title)
+    enorm = normalize_title(expected_title)
+    if tv in by_vol_norm:
         best_c = None
-        best_r = 0.0
+        best_rank: tuple[float, int] = (-1.0, 0)
         for cnorm, cobj in by_vol_norm[tv]:
             r = SequenceMatcher(None, enorm, cnorm).ratio()
-            if r > best_r:
-                best_r = r
+            raw_norm = normalize_title(cobj.get("raw_title") or "")
+            if raw_norm:
+                r = max(r, SequenceMatcher(None, enorm, raw_norm).ratio())
+            is_direct = 1 if int(cobj["n"]) == tn else 0
+            rank = (round(r, 6), is_direct)
+            if rank > best_rank:
+                best_rank = rank
                 best_c = cobj
-        if best_c is not None and best_r >= 0.65:
+        if best_c is not None and best_rank[0] >= 0.85:
             return best_c
-    return direct
+
+    # Fallback: deterministic old_to_new mapping when title suffered heavy upstream OCR truncation
+    if old_to_new_by_vol and tv in old_to_new_by_vol and tn in old_to_new_by_vol[tv]:
+        mapped = by_key.get((tv, old_to_new_by_vol[tv][tn]))
+        if mapped:
+            m_norm = normalize_title(mapped["title"])
+            r_norm = normalize_title(mapped.get("raw_title") or "")
+            if enorm == r_norm or SequenceMatcher(None, enorm, m_norm).ratio() >= 0.60:
+                return mapped
+
+    return None
+
+
+def _replace_batch_dir(target_dir: Path, staged_dir: Path) -> None:
+    target_dir.mkdir(parents=True, exist_ok=True)
+    for old_f in target_dir.glob("batch_*.json"):
+        old_f.unlink()
+    for new_f in sorted(staged_dir.glob("batch_*.json")):
+        shutil.move(str(new_f), str(target_dir / new_f.name))
 
 
 def export_volume_packages(
@@ -431,12 +574,23 @@ def export_volume_packages(
     all_cands: dict[str, Any],
     by_key: dict[tuple[str, int], dict],
     by_vol_norm: dict[str, list[tuple[str, dict]]],
+    old_to_new_by_vol: dict[str, dict[int, int]] | None = None,
 ) -> tuple[Path, Path, int]:
+    if batch_size < 1:
+        raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+
     base_path = BASE_DIR / f"{vol_code}.json"
     if not base_path.exists():
         raise FileNotFoundError(f"Base volume missing: {base_path}")
     vol = json.loads(base_path.read_text(encoding="utf-8"))
     arts = vol["articles"]
+    if old_to_new_by_vol is None:
+        old_to_new_by_vol = load_old_to_new_by_vol()
+    vol_new_to_old = (
+        {new_n: old_n for old_n, new_n in old_to_new_by_vol[vol_code].items()}
+        if vol_code in old_to_new_by_vol
+        else None
+    )
 
     ocr_path = colab_dir / "ocr_cleaned" / f"{vol_code}.json"
     ocr_list = json.loads(ocr_path.read_text(encoding="utf-8")).get("articles", []) if ocr_path.exists() else []
@@ -463,88 +617,106 @@ def export_volume_packages(
 
     batch_dir = ROOT / "work" / f"batches_{vol_code}"
     ref_dir = ROOT / "work" / f"colab_refs_{vol_code}"
-    batch_dir.mkdir(parents=True, exist_ok=True)
-    ref_dir.mkdir(parents=True, exist_ok=True)
 
-    # Clear stale batch files first
-    for old_f in batch_dir.glob("batch_*.json"):
-        old_f.unlink()
-    for old_f in ref_dir.glob("batch_*.json"):
-        old_f.unlink()
+    with tempfile.TemporaryDirectory(prefix=f"swhy_pkg_{vol_code}_") as td:
+        tmp_root = Path(td)
+        tmp_batches = tmp_root / "batches"
+        tmp_refs = tmp_root / "refs"
+        tmp_batches.mkdir()
+        tmp_refs.mkdir()
 
-    num_batches = 0
-    for start in range(0, len(arts), batch_size):
-        num_batches += 1
-        chunk = arts[start : start + batch_size]
-        bpath = batch_dir / f"batch_{num_batches:02d}.json"
-        bpath.write_text(json.dumps(chunk, ensure_ascii=False, indent=2), encoding="utf-8")
+        num_batches = 0
+        for start in range(0, len(arts), batch_size):
+            num_batches += 1
+            chunk = arts[start : start + batch_size]
+            bpath = tmp_batches / f"batch_{num_batches:02d}.json"
+            bpath.write_text(json.dumps(chunk, ensure_ascii=False, indent=2), encoding="utf-8")
 
-        refs_chunk: list[dict[str, Any]] = []
-        for art in chunk:
-            n = int(art["n"])
-            valid_srcs = {it["src"] for it in art.get("illustrations", [])}
+            refs_chunk: list[dict[str, Any]] = []
+            for art in chunk:
+                n = int(art["n"])
+                valid_srcs = {it["src"] for it in art.get("illustrations", [])}
 
-            ocr_rec, matched_ocr_n = match_colab_record(art, ocr_by_n, ocr_list)
-            draft_rec, matched_draft_n = match_colab_record(art, draft_by_n, draft_list)
-            cand_rec, _ = match_colab_record(art, vol_cands_by_n, vol_cands_list)
+                ocr_rec, matched_ocr_n = match_colab_record(art, ocr_by_n, ocr_list, new_to_old=vol_new_to_old)
+                draft_rec, matched_draft_n = match_colab_record(art, draft_by_n, draft_list, new_to_old=vol_new_to_old)
+                cand_rec, _ = match_colab_record(art, vol_cands_by_n, vol_cands_list, new_to_old=vol_new_to_old)
 
-            raw_tx = (ocr_rec or {}).get("text_fixes", [])
-            kept_tx, dropped_tx = filter_text_fixes(raw_tx, art.get("paras", []))
+                raw_tx = (ocr_rec or {}).get("text_fixes", [])
+                kept_tx, dropped_tx = filter_text_fixes(raw_tx, art.get("paras", []))
 
-            # Keep only caption_fixes whose src exists on this base article
-            cap_fixes = [
-                cf for cf in ((ocr_rec or {}).get("caption_fixes") or [])
-                if cf.get("src") in valid_srcs and str(cf.get("caption", "")).strip()
-            ]
+                # Keep only caption_fixes whose src exists on this base article
+                cap_fixes = [
+                    cf for cf in ((ocr_rec or {}).get("caption_fixes") or [])
+                    if cf.get("src") in valid_srcs and str(cf.get("caption", "")).strip()
+                ]
 
-            # Remap & validate cross_link_candidates against current all_catalog.json
-            def clean_cands(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-                out: list[dict[str, Any]] = []
-                seen = set()
-                for c in items or []:
-                    resolved = remap_link_target(
-                        str(c.get("target_vol", "")),
-                        int(c.get("target_n", -1)),
-                        c.get("target_title"),
-                        by_key,
-                        by_vol_norm,
-                    )
-                    if not resolved:
-                        continue
-                    key = (resolved["vol_code"], int(resolved["n"]))
-                    if key == (vol_code, n) or key in seen:
-                        continue
-                    seen.add(key)
-                    out.append(
-                        {
-                            "target_vol": resolved["vol_code"],
-                            "target_vol_name": resolved["vol_name"],
-                            "target_n": int(resolved["n"]),
-                            "target_title": resolved["title"],
-                            "score": c.get("score"),
-                        }
-                    )
-                return out
+                # Remap & validate cross_link_candidates against current all_catalog.json
+                def clean_cands(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+                    out: list[dict[str, Any]] = []
+                    seen = set()
+                    for c in items or []:
+                        if not isinstance(c, dict):
+                            continue
+                        try:
+                            tn = int(c.get("target_n", -1))
+                        except (TypeError, ValueError):
+                            continue
+                        resolved = remap_link_target(
+                            str(c.get("target_vol", "")),
+                            tn,
+                            c.get("target_title"),
+                            by_key,
+                            by_vol_norm,
+                            old_to_new_by_vol=old_to_new_by_vol,
+                        )
+                        if not resolved:
+                            continue
+                        key = (resolved["vol_code"], int(resolved["n"]))
+                        if key == (vol_code, n) or key in seen:
+                            continue
+                        seen.add(key)
+                        out.append(
+                            {
+                                "target_vol": resolved["vol_code"],
+                                "target_vol_name": resolved["vol_name"],
+                                "target_n": int(resolved["n"]),
+                                "target_title": resolved["title"],
+                                "score": c.get("score"),
+                            }
+                        )
+                    return out
 
-            cross_cands = clean_cands((cand_rec or {}).get("cross_volume", []))
-            same_cands = clean_cands((cand_rec or {}).get("same_volume", []))
+                cross_cands = clean_cands((cand_rec or {}).get("cross_volume", []))
+                same_cands = clean_cands((cand_rec or {}).get("same_volume", []))
 
-            # Sanitize draft if present (also remap draft cross_links target_n)
-            clean_draft = None
-            if draft_rec:
-                remapped_draft_links = []
-                for lk in draft_rec.get("cross_links") or []:
-                    if not isinstance(lk, dict):
-                        continue
-                    tv = str(lk.get("target_vol", ""))
-                    try:
-                        tn = int(lk.get("target_n", -1))
-                    except (TypeError, ValueError):
-                        continue
-                    # Look up original title from all_cands if available
-                    orig_meta = all_cands.get(f"{tv}#{tn}", {})
-                    resolved = remap_link_target(tv, tn, orig_meta.get("title"), by_key, by_vol_norm)
-                    if resolved and (resolved["vol_code"], int(resolved["n"])) != (vol_code, n):
+                # Sanitize draft if present (also remap & deduplicate draft cross_links target_n)
+                clean_draft = None
+                if draft_rec:
+                    remapped_draft_links = []
+                    seen_draft_targets = set()
+                    for lk in draft_rec.get("cross_links") or []:
+                        if not isinstance(lk, dict):
+                            continue
+                        tv = str(lk.get("target_vol", ""))
+                        try:
+                            tn = int(lk.get("target_n", -1))
+                        except (TypeError, ValueError):
+                            continue
+                        orig_meta = all_cands.get(f"{tv}#{tn}") or {}
+                        resolved = remap_link_target(
+                            tv,
+                            tn,
+                            orig_meta.get("title"),
+                            by_key,
+                            by_vol_norm,
+                            old_to_new_by_vol=old_to_new_by_vol,
+                        )
+                        if not resolved:
+                            continue
+                        key = (resolved["vol_code"], int(resolved["n"]))
+                        if key == (vol_code, n) or key in seen_draft_targets:
+                            continue
+                        seen_draft_targets.add(key)
                         remapped_draft_links.append(
                             {
                                 "target_vol": resolved["vol_code"],
@@ -554,37 +726,40 @@ def export_volume_packages(
                                 "reason": lk.get("reason", ""),
                             }
                         )
-                clean_draft = {
-                    "matched_colab_n": matched_draft_n,
-                    "guide": draft_rec.get("guide"),
-                    "cross_links": remapped_draft_links,
-                    "modern_science": draft_rec.get("modern_science"),
-                    "kids_edition": draft_rec.get("kids_edition"),
-                    "draft_validation_warnings": draft_rec.get("draft_validation_warnings", []),
-                }
+                    clean_draft = {
+                        "matched_colab_n": matched_draft_n,
+                        "guide": draft_rec.get("guide"),
+                        "cross_links": remapped_draft_links,
+                        "modern_science": draft_rec.get("modern_science"),
+                        "kids_edition": draft_rec.get("kids_edition"),
+                        "draft_validation_warnings": draft_rec.get("draft_validation_warnings", []),
+                    }
 
-            refs_chunk.append(
-                {
-                    "n": n,
-                    "title": art["title"],
-                    "page": art["page"],
-                    "end_page": art["end_page"],
-                    "matched_colab_ocr_n": matched_ocr_n,
-                    "ocr_title_fix": (ocr_rec or {}).get("title_fix"),
-                    "filtered_text_fixes": kept_tx,
-                    "dropped_text_fixes": dropped_tx,
-                    "caption_fixes": cap_fixes,
-                    "swallowed_article_hint": (ocr_rec or {}).get("swallowed_article_hint", ""),
-                    "cross_link_candidates": {
-                        "cross_volume": cross_cands[:10],
-                        "same_volume": same_cands[:4],
-                    },
-                    "colab_draft": clean_draft,
-                }
-            )
+                refs_chunk.append(
+                    {
+                        "n": n,
+                        "title": art["title"],
+                        "page": art["page"],
+                        "end_page": art["end_page"],
+                        "matched_colab_ocr_n": matched_ocr_n,
+                        "ocr_title_fix": (ocr_rec or {}).get("title_fix"),
+                        "filtered_text_fixes": kept_tx,
+                        "dropped_text_fixes": dropped_tx,
+                        "caption_fixes": cap_fixes,
+                        "swallowed_article_hint": (ocr_rec or {}).get("swallowed_article_hint", ""),
+                        "cross_link_candidates": {
+                            "cross_volume": cross_cands[:10],
+                            "same_volume": same_cands[:4],
+                        },
+                        "colab_draft": clean_draft,
+                    }
+                )
 
-        rpath = ref_dir / f"batch_{num_batches:02d}.json"
-        rpath.write_text(json.dumps(refs_chunk, ensure_ascii=False, indent=2), encoding="utf-8")
+            rpath = tmp_refs / f"batch_{num_batches:02d}.json"
+            rpath.write_text(json.dumps(refs_chunk, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        _replace_batch_dir(batch_dir, tmp_batches)
+        _replace_batch_dir(ref_dir, tmp_refs)
 
     return batch_dir, ref_dir, num_batches
 
@@ -597,6 +772,10 @@ def main() -> int:
     ap.add_argument("--batch-size", type=int, default=18, help="Articles per batch (default: 18)")
     ap.add_argument("--report-only", action="store_true", help="Only generate the 13-volume audit report")
     args = ap.parse_args()
+
+    if args.batch_size < 1:
+        print(f"ERROR: --batch-size must be >= 1, got {args.batch_size}")
+        return 1
 
     colab_dir = Path(args.colab_dir)
     if not colab_dir.exists():
@@ -628,9 +807,18 @@ def main() -> int:
     all_cands = json.loads(cand_path.read_text(encoding="utf-8")) if cand_path.exists() else {}
     all_catalog = json.loads((BASE_DIR / "all_catalog.json").read_text(encoding="utf-8"))
     by_key, by_vol_norm = build_catalog_resolver(all_catalog)
+    old_to_new_by_vol = load_old_to_new_by_vol()
 
     for vc in target_vols:
-        bdir, rdir, nb = export_volume_packages(vc, args.batch_size, colab_dir, all_cands, by_key, by_vol_norm)
+        bdir, rdir, nb = export_volume_packages(
+            vc,
+            args.batch_size,
+            colab_dir,
+            all_cands,
+            by_key,
+            by_vol_norm,
+            old_to_new_by_vol=old_to_new_by_vol,
+        )
         print(f"Exported {vc}: {nb} batches -> {bdir} | Colab refs -> {rdir}")
 
     return 0

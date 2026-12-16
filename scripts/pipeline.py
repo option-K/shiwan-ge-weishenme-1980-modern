@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -51,6 +53,9 @@ def cmd_status() -> int:
 
 def cmd_prepare_vol_batches(vol_code: str, batch_size: int) -> int:
     """Split any volume in work/base/<vol_code>.json into batches for AI enrichment."""
+    if batch_size < 1:
+        print(f"ERROR: --batch-size must be >= 1, got {batch_size}")
+        return 1
     base_file = ROOT / "work" / "base" / f"{vol_code}.json"
     if not base_file.exists():
         print(f"Base file missing: {base_file}. Run `pipeline.py prepare-base` first.")
@@ -59,13 +64,25 @@ def cmd_prepare_vol_batches(vol_code: str, batch_size: int) -> int:
     out_dir = ROOT / "work" / f"batches_{vol_code}"
     out_dir.mkdir(parents=True, exist_ok=True)
     arts = vol["articles"]
-    idx = 0
-    for start in range(0, len(arts), batch_size):
-        idx += 1
-        chunk = arts[start : start + batch_size]
-        p = out_dir / f"batch_{idx:02d}.json"
-        p.write_text(json.dumps(chunk, ensure_ascii=False, indent=2), encoding="utf-8")
-        print(f"  {p.name}: #{chunk[0]['n']}..#{chunk[-1]['n']} ({len(chunk)} articles)")
+
+    with tempfile.TemporaryDirectory(prefix=f"swhy_bat_{vol_code}_") as td:
+        tmp_dir = Path(td)
+        summaries: list[str] = []
+        idx = 0
+        for start in range(0, len(arts), batch_size):
+            idx += 1
+            chunk = arts[start : start + batch_size]
+            p = tmp_dir / f"batch_{idx:02d}.json"
+            p.write_text(json.dumps(chunk, ensure_ascii=False, indent=2), encoding="utf-8")
+            summaries.append(f"  {p.name}: #{chunk[0]['n']}..#{chunk[-1]['n']} ({len(chunk)} articles)")
+
+        for old_f in out_dir.glob("batch_*.json"):
+            old_f.unlink()
+        for new_f in sorted(tmp_dir.glob("batch_*.json")):
+            shutil.move(str(new_f), str(out_dir / new_f.name))
+
+    for line in summaries:
+        print(line)
     print(f"Prepared {idx} batches for {vol_code} -> {out_dir}")
     return 0
 
@@ -81,8 +98,10 @@ def main() -> int:
     p_bat = sub.add_parser("prepare-batches", help="Split any volume into enrichment batches")
     p_bat.add_argument("--vol", required=True)
     p_bat.add_argument("--batch-size", type=int, default=18)
-    p_val = sub.add_parser("validate", help="Validate enrichment batches for any volume")
+    p_val = sub.add_parser("validate", help="Validate enrichment batches or canonical enrichments/<vol>.json")
     p_val.add_argument("--vol", default="动物_1", help="Volume code (default: 动物_1)")
+    p_val.add_argument("--enrichment", action="store_true", help="Validate canonical enrichments/<vol>.json")
+    p_val.add_argument("--all", action="store_true", help="Validate all 14 canonical enrichments/*.json files")
     p_val.add_argument("batches", nargs="*")
     p_build = sub.add_parser("build", help="Merge enrichments and build 14-volume Web + JSON data")
     p_build.add_argument("--merge-vol", action="append", default=None, help="Volume(s) to merge from work/enriched_<vol>/")
@@ -120,7 +139,13 @@ def main() -> int:
     if args.cmd == "prepare-batches":
         return cmd_prepare_vol_batches(args.vol, args.batch_size)
     if args.cmd == "validate":
-        return run_step("validate_enrichment.py", ["--vol", args.vol, *args.batches])
+        ex = ["--vol", args.vol]
+        if args.enrichment:
+            ex.append("--enrichment")
+        if args.all:
+            ex.append("--all")
+        ex.extend(args.batches)
+        return run_step("validate_enrichment.py", ex)
     if args.cmd == "build":
         ex = []
         if args.no_merge:

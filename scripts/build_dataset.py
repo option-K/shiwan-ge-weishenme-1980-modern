@@ -79,7 +79,21 @@ def merge_batches_to_enrichment(vol_code: str) -> Path:
         raw = json.loads(bf.read_text(encoding="utf-8"))
         items = raw.get("articles") if isinstance(raw, dict) else raw
         for item in items:
-            merged[int(item["n"])] = item
+            n = int(item["n"])
+            if n in merged:
+                raise ValueError(f"{vol_code}: duplicate article #{n} across batches (conflict in {bf.name})")
+            merged[n] = item
+
+    base_path = BASE_DIR / f"{vol_code}.json"
+    if base_path.exists():
+        base_ns = {int(a["n"]) for a in json.loads(base_path.read_text(encoding="utf-8")).get("articles", [])}
+        got_ns = set(merged.keys())
+        if got_ns != base_ns:
+            missing = sorted(base_ns - got_ns)
+            extra = sorted(got_ns - base_ns)
+            raise ValueError(
+                f"{vol_code}: merged batches do not cover base articles (missing={missing}, extra={extra})"
+            )
 
     ordered = [merged[n] for n in sorted(merged.keys())]
     out_path = ENRICHMENTS_DIR / f"{vol_code}.json"
@@ -173,7 +187,8 @@ def build_all(vols_to_merge: list[str] | None = None) -> None:
                     if it["src"] in cfix_map and cfix_map[it["src"]].strip():
                         it["caption"] = cfix_map[it["src"]].strip()
                 author = (enr["author"] if enr.get("author") is not None else (art.get("author") or "")).strip()
-                title = (enr.get("title") or art["title"]).strip()
+                ov_title = (enr.get("title") or "").strip()
+                title = ov_title or art["title"].strip()
 
                 # Resolve cross links against master catalog
                 resolved_links: list[dict] = []

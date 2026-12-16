@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import tempfile
 from pathlib import Path
 from PIL import Image
 
@@ -190,6 +191,11 @@ SCAN_OVERRIDES = {
     62: {
         "author": "孙仲康",
         "end_page": 111,
+        "prepend_paras": [
+            "蝽象（俗称“放屁虫”或“臭大姐”）是一类比较常见的半翅目昆虫。",
+            "在昆虫世界里，蝽象的名声并不好。因为许多种蝽象会放臭屁，而且除少数种类外，绝大多数又是为害各种农作物、蔬菜果树和森林的主要害虫。",
+            "蝽象为什么特别臭呢？",
+        ],
         "paras": None,  # trim swallowed 臭虫 paras [5:]
         "trim_paras": 5,
     },
@@ -516,50 +522,167 @@ ANIMAL_2_SCAN_OVERRIDES = {
 }
 
 
-def crop_recovered_illustrations_animal2() -> dict[int, list[dict]]:
-    """Crop clean woodcut illustrations for Animal_2 recovered/missing-illus articles from rendered scans."""
-    out_dir = ILLUS_OUT_DIR / "动物_2"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    missing_dir = ROOT / "work" / "missing_pages_动物_2"
-    extra: dict[int, list[dict]] = {}
+ANIMAL_1_RECOVERED_ILLUS: list[dict] = [
+    # Note: #82 (p.141) and #85 (p.145) already carry upstream illustrations p141_0.jpg / p145_0.jpg.
+    {
+        "n": 63,
+        "page": 111,
+        "box": [0.72, 0.70, 0.91, 0.85],
+        "fname": "p111_recovered_0.jpg",
+        "caption": "臭虫形态图",
+    },
+]
 
-    specs = [
-        # (new_article_n, page_num, src_png, crop_box_frac (x0,y0,x1,y1), out_name, caption)
-        (17, 31, missing_dir / "p-045.png", (0.69, 0.09, 0.90, 0.39), "p031_recovered_0.jpg", "蛇头骨与可活动下颌张大示意图"),
-        (68, 111, missing_dir / "p-125.png", (0.24, 0.08, 0.80, 0.23), "p111_recovered_0.jpg", "母鸡产蛋后引颈咯咯叫与公鸡配种示意图"),
-        (69, 112, missing_dir / "p-126.png", (0.10, 0.13, 0.33, 0.31), "p112_recovered_0.jpg", "鸡蛋剖面结构（气室、卵黄、胚胎）示意图"),
-        (69, 112, missing_dir / "p-126.png", (0.51, 0.63, 0.83, 0.88), "p112_recovered_1.jpg", "母鸡卵巢、输卵管与子宫形成鸡蛋通道示意图"),
-        (70, 113, missing_dir / "p-127.png", (0.72, 0.70, 0.87, 0.84), "p113_recovered_0.jpg", "鸡蛋浸入盐酸溶解碳酸钙蛋壳实验示意图"),
-        (70, 115, missing_dir / "p-129.png", (0.56, 0.11, 0.89, 0.36), "p115_recovered_0.jpg", "母鸡输卵管包裹杂物形成无黄蛋与双黄蛋示意图"),
-        (73, 118, missing_dir / "p-132.png", (0.09, 0.66, 0.44, 0.83), "p118_recovered_0.jpg", "倒提小鸡看姿态与脚印辨别雌雄示意图"),
-    ]
-    for new_n, page_num, png_path, box, fname, caption in specs:
-        if not png_path.exists():
-            continue
-        im = Image.open(png_path).convert("RGB")
-        w, h = im.size
-        crop = im.crop((int(w * box[0]), int(h * box[1]), int(w * box[2]), int(h * box[3])))
-        dest = out_dir / fname
-        crop.save(dest, format="JPEG", quality=88)
-        extra.setdefault(new_n, []).append(
-            {
-                "src": f"assets/illus/动物_2/{fname}",
+ANIMAL_2_RECOVERED_ILLUS: list[dict] = [
+    {"n": 17, "page": 31, "box": [0.69, 0.09, 0.90, 0.39], "fname": "p031_recovered_0.jpg", "caption": "蛇头骨与可活动下颌张大示意图"},
+    {"n": 68, "page": 111, "box": [0.24, 0.08, 0.80, 0.23], "fname": "p111_recovered_0.jpg", "caption": "母鸡产蛋后引颈咯咯叫与公鸡配种示意图"},
+    {"n": 69, "page": 112, "box": [0.10, 0.13, 0.33, 0.31], "fname": "p112_recovered_0.jpg", "caption": "鸡蛋剖面结构（气室、卵黄、胚胎）示意图"},
+    {"n": 69, "page": 112, "box": [0.51, 0.63, 0.83, 0.88], "fname": "p112_recovered_1.jpg", "caption": "母鸡卵巢、输卵管与子宫形成鸡蛋通道示意图"},
+    {"n": 70, "page": 113, "box": [0.72, 0.70, 0.87, 0.84], "fname": "p113_recovered_0.jpg", "caption": "鸡蛋浸入盐酸溶解碳酸钙蛋壳实验示意图"},
+    {"n": 70, "page": 115, "box": [0.56, 0.11, 0.89, 0.36], "fname": "p115_recovered_0.jpg", "caption": "母鸡输卵管包裹杂物形成无黄蛋与双黄蛋示意图"},
+    {"n": 73, "page": 118, "box": [0.09, 0.66, 0.44, 0.83], "fname": "p118_recovered_0.jpg", "caption": "倒提小鸡看姿态与脚印辨别雌雄示意图"},
+]
+
+
+def _load_crop_meta() -> dict[str, dict]:
+    meta_path = ROOT / "work" / ".crop_meta.json"
+    if meta_path.exists():
+        try:
+            return json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+    return {}
+
+
+def _save_crop_meta(meta: dict[str, dict]) -> None:
+    meta_path = ROOT / "work" / ".crop_meta.json"
+    meta_path.parent.mkdir(parents=True, exist_ok=True)
+    meta_path.write_text(
+        json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+
+def _lookup_vol_pdf_offset(vol_code: str) -> int:
+    cat_path = UPSTREAM_DATA / "catalog.js"
+    if not cat_path.exists():
+        return 0
+    catalog_raw = load_js(cat_path)
+    return int(catalog_raw.get(f"《十万个为什么》{vol_code}", {}).get("offset", 0))
+
+
+def crop_recovered_illustrations_from_override(
+    vol_code: str,
+    specs: list[dict],
+    pdf_offset: int | None = None,
+    force: bool = False,
+) -> dict[int, list[dict]]:
+    """Crop clean woodcut illustrations for a volume directly from PDF pages (with scan fallback)."""
+    if not specs:
+        return {}
+    if pdf_offset is None:
+        pdf_offset = _lookup_vol_pdf_offset(vol_code)
+
+    out_dir = ILLUS_OUT_DIR / vol_code
+    out_dir.mkdir(parents=True, exist_ok=True)
+    extra: dict[int, list[dict]] = {}
+    pdf_path = PDF_DIR / f"《十万个为什么》{vol_code}.pdf"
+
+    crop_meta = _load_crop_meta()
+    meta_dirty = False
+    rendered_pages: dict[int, Path] = {}
+
+    with tempfile.TemporaryDirectory(prefix=f"swhy_crop_{vol_code}_") as td:
+        tmp_dir = Path(td)
+        for sp in specs:
+            new_n = int(sp["n"])
+            page_num = int(sp["page"])
+            box = [float(v) for v in sp["box"]]
+            fname = sp["fname"]
+            caption = sp.get("caption", "")
+            dest = out_dir / fname
+
+            explicit_pdf_page = sp.get("pdf_page")
+            pdf_p = int(explicit_pdf_page) if explicit_pdf_page else (page_num + int(pdf_offset) if pdf_offset else None)
+            sig = {
                 "page": page_num,
-                "caption": caption,
-                "raw_caption": "",
+                "pdf_page": pdf_p,
+                "box": [round(v, 6) for v in box],
+                "src_img": sp.get("src_img"),
             }
-        )
+            meta_key = f"{vol_code}/{fname}"
+            spec_changed = meta_key in crop_meta and crop_meta[meta_key] != sig
+            need_crop = force or (not dest.exists()) or spec_changed or (meta_key not in crop_meta)
+
+            if need_crop:
+                src_img: Path | None = None
+                if sp.get("src_img"):
+                    cand = ROOT / sp["src_img"]
+                    if not cand.exists():
+                        raise FileNotFoundError(
+                            f"Missing configured src_img for {vol_code} #{new_n} {fname}: {cand}"
+                        )
+                    src_img = cand
+                elif pdf_p is not None and pdf_path.exists():
+                    if pdf_p not in rendered_pages:
+                        prefix = tmp_dir / f"p{pdf_p}"
+                        subprocess.run(
+                            ["pdftoppm", "-png", "-r", "150", "-f", str(pdf_p), "-l", str(pdf_p), str(pdf_path), str(prefix)],
+                            check=True,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        )
+                        pngs = sorted(tmp_dir.glob(f"p{pdf_p}-*.png"))
+                        if not pngs:
+                            raise RuntimeError(f"pdftoppm produced no image for {pdf_path} page {pdf_p}")
+                        rendered_pages[pdf_p] = pngs[0]
+                    src_img = rendered_pages[pdf_p]
+                else:
+                    scan_cand = ROOT / "web" / "scans" / vol_code / f"p{page_num:03d}.jpg"
+                    if scan_cand.exists():
+                        src_img = scan_cand
+
+                if src_img is not None and src_img.exists():
+                    im = Image.open(src_img).convert("RGB")
+                    w, h = im.size
+                    crop = im.crop((int(w * box[0]), int(h * box[1]), int(w * box[2]), int(h * box[3])))
+                    crop.save(dest, format="JPEG", quality=88)
+                    crop_meta[meta_key] = sig
+                    meta_dirty = True
+                elif not dest.exists() or spec_changed or force:
+                    raise FileNotFoundError(
+                        f"Cannot crop recovered illustration {vol_code} #{new_n} {fname}: "
+                        f"missing PDF {pdf_path} (page={pdf_p}) and scan web/scans/{vol_code}/p{page_num:03d}.jpg"
+                    )
+
+            if not dest.exists():
+                raise RuntimeError(f"Recovered illustration missing after crop step: {dest}")
+
+            extra.setdefault(new_n, []).append(
+                {
+                    "src": f"assets/illus/{vol_code}/{fname}",
+                    "page": page_num,
+                    "caption": caption,
+                    "raw_caption": "",
+                }
+            )
+
+    if meta_dirty:
+        _save_crop_meta(crop_meta)
     return extra
 
 
-def build_animal2_base(upstream_vol: dict, upstream_illus: dict) -> list[dict]:
+def build_animal2_base(upstream_vol: dict, upstream_illus: dict, pdf_offset: int | None = None) -> list[dict]:
     old_by_new: dict[int, dict] = {}
     for a in upstream_vol["articles"]:
         new_n = map_old_to_new_animal2(a["n"])
         old_by_new[new_n] = a
 
     copy_volume_illus("动物_2")
-    recovered_illus = crop_recovered_illustrations_animal2()
+    recovered_illus = crop_recovered_illustrations_from_override(
+        "动物_2",
+        ANIMAL_2_RECOVERED_ILLUS,
+        pdf_offset=14 if pdf_offset is None else pdf_offset,
+    )
     illus_by_new: dict[int, list[dict]] = {}
     for old_n_str, items in upstream_illus.items():
         old_n = int(old_n_str)
@@ -598,21 +721,25 @@ def build_animal2_base(upstream_vol: dict, upstream_illus: dict) -> list[dict]:
 
         if ov and ov.get("paras") is not None:
             paras = list(ov["paras"])
-            author = ov.get("author", "")
+            author = (ov["author"] if ov.get("author") is not None else "").strip()
             end_page = ov.get("end_page", end_page)
             raw_title = old["title"] if old else title
         elif old is not None:
             paras = list(old["paras"])
-            if ov and ov.get("trim_paras"):
+            if ov and ov.get("trim_paras") is not None:
                 paras = paras[: ov["trim_paras"]]
-            author = (ov.get("author") if ov and ov.get("author") else old.get("author", "")) or ""
+            if ov and ov.get("prepend_paras"):
+                paras = list(ov["prepend_paras"]) + paras
+            author = (ov["author"] if ov and ov.get("author") is not None else old.get("author", "")).strip()
             raw_title = old["title"]
-            if ov and ov.get("end_page"):
+            if ov and ov.get("end_page") is not None:
                 end_page = ov["end_page"]
             else:
                 end_page = old.get("end", end_page)
         else:
             raise RuntimeError(f"Missing article data for Animal_2 #{n}")
+
+        page_out = int(ov["page"]) if ov and ov.get("page") is not None else page
 
         # Fix OCR typo verified directly from p-125.png scan for #68
         if n == 68:
@@ -623,7 +750,7 @@ def build_animal2_base(upstream_vol: dict, upstream_illus: dict) -> list[dict]:
                 "n": n,
                 "title": title,
                 "raw_title": raw_title,
-                "page": page,
+                "page": page_out,
                 "end_page": end_page,
                 "author": author,
                 "paras": paras,
@@ -633,66 +760,13 @@ def build_animal2_base(upstream_vol: dict, upstream_illus: dict) -> list[dict]:
     return articles
 
 
-def crop_recovered_illustrations_from_override(vol_code: str, specs: list[dict]) -> dict[int, list[dict]]:
-    """Crop clean woodcut illustrations for a volume from its rendered scan or PDF pages."""
-    if not specs:
-        return {}
-    out_dir = ILLUS_OUT_DIR / vol_code
-    out_dir.mkdir(parents=True, exist_ok=True)
-    extra: dict[int, list[dict]] = {}
-    pdf_path = PDF_DIR / f"《十万个为什么》{vol_code}.pdf"
-    tmp_dir = ROOT / "work" / f"crop_tmp_{vol_code}"
-    tmp_dir.mkdir(parents=True, exist_ok=True)
-
-    for sp in specs:
-        new_n = int(sp["n"])
-        page_num = int(sp["page"])
-        box = sp["box"]
-        fname = sp["fname"]
-        caption = sp.get("caption", "")
-        dest = out_dir / fname
-
-        src_img: Path | None = None
-        if sp.get("src_img"):
-            cand = ROOT / sp["src_img"]
-            if cand.exists():
-                src_img = cand
-        if src_img is None and sp.get("pdf_page") and pdf_path.exists():
-            pdf_p = int(sp["pdf_page"])
-            prefix = tmp_dir / f"p{pdf_p}"
-            subprocess.run(
-                ["pdftoppm", "-png", "-r", "150", "-f", str(pdf_p), "-l", str(pdf_p), str(pdf_path), str(prefix)],
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            pngs = sorted(tmp_dir.glob(f"p{pdf_p}-*.png"))
-            if pngs:
-                src_img = pngs[0]
-        if src_img is None:
-            scan_cand = ROOT / "web" / "scans" / vol_code / f"p{page_num:03d}.jpg"
-            if scan_cand.exists():
-                src_img = scan_cand
-
-        if not dest.exists() and src_img and src_img.exists():
-            im = Image.open(src_img).convert("RGB")
-            w, h = im.size
-            crop = im.crop((int(w * box[0]), int(h * box[1]), int(w * box[2]), int(h * box[3])))
-            crop.save(dest, format="JPEG", quality=88)
-
-        if dest.exists():
-            extra.setdefault(new_n, []).append(
-                {
-                    "src": f"assets/illus/{vol_code}/{fname}",
-                    "page": page_num,
-                    "caption": caption,
-                    "raw_caption": "",
-                }
-            )
-    return extra
-
-
-def build_volume_from_override(vol_code: str, upstream_vol: dict, upstream_illus: dict, override: dict) -> tuple[list[dict], int]:
+def build_volume_from_override(
+    vol_code: str,
+    upstream_vol: dict,
+    upstream_illus: dict,
+    override: dict,
+    pdf_offset: int | None = None,
+) -> tuple[list[dict], int]:
     """Build a repaired volume from declarative overrides/<vol_code>.json."""
     toc = [(int(n), int(pg), str(t)) for n, pg, t in override["toc"]]
     old_to_new = {int(k): int(v) for k, v in override["old_to_new"].items()}
@@ -707,7 +781,11 @@ def build_volume_from_override(vol_code: str, upstream_vol: dict, upstream_illus
             old_by_new[old_to_new[old_n]] = a
 
     copy_volume_illus(vol_code)
-    recovered_illus = crop_recovered_illustrations_from_override(vol_code, override.get("recovered_illus", []))
+    recovered_illus = crop_recovered_illustrations_from_override(
+        vol_code,
+        override.get("recovered_illus", []),
+        pdf_offset=pdf_offset,
+    )
 
     illus_by_new: dict[int, list[dict]] = {}
     for old_n_str, items in upstream_illus.items():
@@ -753,7 +831,7 @@ def build_volume_from_override(vol_code: str, upstream_vol: dict, upstream_illus
 
         if ov and ov.get("paras") is not None:
             paras = list(ov["paras"])
-            author = (ov.get("author") or (old.get("author", "") if old else "") or "").strip()
+            author = (ov["author"] if ov.get("author") is not None else (old.get("author", "") if old else "")).strip()
             end_page = int(ov.get("end_page", end_page))
             raw_title = old["title"] if old else title
         elif old is not None:
@@ -763,7 +841,9 @@ def build_volume_from_override(vol_code: str, upstream_vol: dict, upstream_illus
                 paras = paras[s0:s1]
             elif ov and ov.get("trim_paras") is not None:
                 paras = paras[: int(ov["trim_paras"])]
-            author = ((ov.get("author") if ov and ov.get("author") else old.get("author", "")) or "").strip()
+            if ov and ov.get("prepend_paras"):
+                paras = list(ov["prepend_paras"]) + paras
+            author = (ov["author"] if ov and ov.get("author") is not None else old.get("author", "")).strip()
             raw_title = old["title"]
             if ov and ov.get("end_page") is not None:
                 end_page = int(ov["end_page"])
@@ -772,12 +852,14 @@ def build_volume_from_override(vol_code: str, upstream_vol: dict, upstream_illus
         else:
             raise RuntimeError(f"Missing article data for {vol_code} #{n} ({title})")
 
+        page_out = int(ov["page"]) if ov and ov.get("page") is not None else page
+
         articles.append(
             {
                 "n": n,
                 "title": title,
                 "raw_title": raw_title,
-                "page": page,
+                "page": page_out,
                 "end_page": end_page,
                 "author": author,
                 "paras": paras,
@@ -812,40 +894,6 @@ def map_old_to_new_animal1(old_n: int) -> int:
     return old_n + 3
 
 
-def crop_recovered_illustrations() -> dict[int, list[dict]]:
-    """Crop clean woodcut illustrations for the 3 recovered articles from rendered scan pages."""
-    out_dir = ILLUS_OUT_DIR / "动物_1"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    missing_dir = ROOT / "work" / "missing_pages"
-    extra: dict[int, list[dict]] = {}
-
-    specs = [
-        # (new_article_n, page_num, src_png, crop_box_frac (x0,y0,x1,y1), out_name, caption)
-        (63, 111, missing_dir / "p-125.png", (0.72, 0.70, 0.91, 0.85), "p111_recovered_0.jpg", "臭虫形态图"),
-        (82, 141, missing_dir / "p-155.png", (0.65, 0.10, 0.89, 0.45), "p141_recovered_0.jpg", "玉米螟成虫及钻蛀玉米秆的幼虫"),
-        (82, 141, missing_dir / "p-155.png", (0.12, 0.51, 0.36, 0.76), "p141_recovered_1.jpg", "烧毁越冬玉米秆防治玉米螟"),
-        (85, 145, missing_dir / "p-159.png", (0.63, 0.27, 0.90, 0.45), "p145_recovered_0.jpg", "振翅频率较低的蝴蝶"),
-        (85, 145, missing_dir / "p-159.png", (0.14, 0.64, 0.31, 0.83), "p145_recovered_1.jpg", "振翅高频发声的家蝇与蚊子"),
-    ]
-    for new_n, page_num, png_path, box, fname, caption in specs:
-        if not png_path.exists():
-            continue
-        im = Image.open(png_path).convert("RGB")
-        w, h = im.size
-        crop = im.crop((int(w * box[0]), int(h * box[1]), int(w * box[2]), int(h * box[3])))
-        dest = out_dir / fname
-        crop.save(dest, format="JPEG", quality=88)
-        extra.setdefault(new_n, []).append(
-            {
-                "src": f"assets/illus/动物_1/{fname}",
-                "page": page_num,
-                "caption": caption,
-                "raw_caption": "",
-            }
-        )
-    return extra
-
-
 def copy_volume_illus(vol_code: str) -> int:
     src_dir = UPSTREAM_ILLUS / vol_code
     if not src_dir.exists():
@@ -870,32 +918,30 @@ def copy_all_illus() -> dict[str, int]:
 
 def extract_covers() -> None:
     COVERS_DIR.mkdir(parents=True, exist_ok=True)
-    tmp_dir = ROOT / "work" / "cover_tmp"
-    tmp_dir.mkdir(parents=True, exist_ok=True)
-    for vol_code, _, _ in VOLUMES:
-        out_jpg = COVERS_DIR / f"{vol_code}.jpg"
-        if out_jpg.exists() and out_jpg.stat().st_size > 0:
-            continue
-        pdf_path = PDF_DIR / f"《十万个为什么》{vol_code}.pdf"
-        if not pdf_path.exists():
-            continue
-        prefix = tmp_dir / vol_code
-        subprocess.run(
-            ["pdftoppm", "-png", "-r", "90", "-f", "1", "-l", "1", str(pdf_path), str(prefix)],
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        pngs = sorted(tmp_dir.glob(f"{vol_code}-*.png"))
-        if pngs:
-            im = Image.open(pngs[0]).convert("RGB")
-            im.thumbnail((420, 620), Image.Resampling.LANCZOS)
-            im.save(out_jpg, format="JPEG", quality=84, optimize=True)
-            for p in pngs:
-                p.unlink(missing_ok=True)
+    with tempfile.TemporaryDirectory(prefix="swhy_covers_") as td:
+        tmp_dir = Path(td)
+        for vol_code, _, _ in VOLUMES:
+            out_jpg = COVERS_DIR / f"{vol_code}.jpg"
+            if out_jpg.exists() and out_jpg.stat().st_size > 0:
+                continue
+            pdf_path = PDF_DIR / f"《十万个为什么》{vol_code}.pdf"
+            if not pdf_path.exists():
+                continue
+            prefix = tmp_dir / vol_code
+            subprocess.run(
+                ["pdftoppm", "-png", "-r", "90", "-f", "1", "-l", "1", str(pdf_path), str(prefix)],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            pngs = sorted(tmp_dir.glob(f"{vol_code}-*.png"))
+            if pngs:
+                im = Image.open(pngs[0]).convert("RGB")
+                im.thumbnail((420, 620), Image.Resampling.LANCZOS)
+                im.save(out_jpg, format="JPEG", quality=84, optimize=True)
 
 
-def build_animal1_base(upstream_vol: dict, upstream_illus: dict) -> list[dict]:
+def build_animal1_base(upstream_vol: dict, upstream_illus: dict, pdf_offset: int | None = None) -> list[dict]:
     old_by_new: dict[int, dict] = {}
     for a in upstream_vol["articles"]:
         new_n = map_old_to_new_animal1(a["n"])
@@ -903,7 +949,11 @@ def build_animal1_base(upstream_vol: dict, upstream_illus: dict) -> list[dict]:
 
     # Map illustrations by page number & old article number
     copy_volume_illus("动物_1")
-    recovered_illus = crop_recovered_illustrations()
+    recovered_illus = crop_recovered_illustrations_from_override(
+        "动物_1",
+        ANIMAL_1_RECOVERED_ILLUS,
+        pdf_offset=14 if pdf_offset is None else pdf_offset,
+    )
     illus_by_new: dict[int, list[dict]] = {}
     for old_n_str, items in upstream_illus.items():
         old_n = int(old_n_str)
@@ -942,21 +992,25 @@ def build_animal1_base(upstream_vol: dict, upstream_illus: dict) -> list[dict]:
 
         if ov and ov.get("paras") is not None:
             paras = list(ov["paras"])
-            author = ov.get("author", "")
+            author = (ov["author"] if ov.get("author") is not None else "").strip()
             end_page = ov.get("end_page", end_page)
             raw_title = old["title"] if old else title
         elif old is not None:
             paras = list(old["paras"])
-            if ov and ov.get("trim_paras"):
+            if ov and ov.get("trim_paras") is not None:
                 paras = paras[: ov["trim_paras"]]
-            author = (ov.get("author") if ov and ov.get("author") else old.get("author", "")) or ""
+            if ov and ov.get("prepend_paras"):
+                paras = list(ov["prepend_paras"]) + paras
+            author = (ov["author"] if ov and ov.get("author") is not None else old.get("author", "")).strip()
             raw_title = old["title"]
-            if ov and ov.get("end_page"):
+            if ov and ov.get("end_page") is not None:
                 end_page = ov["end_page"]
             else:
                 end_page = old.get("end", end_page)
         else:
             raise RuntimeError(f"Missing article data for Animal_1 #{n}")
+
+        page_out = int(ov["page"]) if ov and ov.get("page") is not None else page
 
         # Fix known author for #22 from Weibo scan screenshot
         if n == 22 and not author:
@@ -977,7 +1031,7 @@ def build_animal1_base(upstream_vol: dict, upstream_illus: dict) -> list[dict]:
                 "n": n,
                 "title": title,
                 "raw_title": raw_title,
-                "page": page,
+                "page": page_out,
                 "end_page": end_page,
                 "author": author,
                 "paras": paras,
@@ -1010,15 +1064,21 @@ def main() -> int:
         vol_illus = illus_raw.get(vol_key, {})
 
         override_path = OVERRIDES_DIR / f"{vol_code}.json"
+        if vol_code in ("动物_1", "动物_2") and override_path.exists():
+            raise RuntimeError(
+                f"Found unexpected {override_path}, but {vol_code} uses hardcoded builder in prepare_base.py"
+            )
         if vol_code == "动物_1":
-            articles = build_animal1_base(vol_raw, vol_illus)
+            articles = build_animal1_base(vol_raw, vol_illus, pdf_offset=offset)
             total_pages = 249
         elif vol_code == "动物_2":
-            articles = build_animal2_base(vol_raw, vol_illus)
+            articles = build_animal2_base(vol_raw, vol_illus, pdf_offset=offset)
             total_pages = 236
         elif override_path.exists():
             ov_data = json.loads(override_path.read_text(encoding="utf-8"))
-            articles, total_pages = build_volume_from_override(vol_code, vol_raw, vol_illus, ov_data)
+            articles, total_pages = build_volume_from_override(
+                vol_code, vol_raw, vol_illus, ov_data, pdf_offset=offset
+            )
         else:
             articles = []
             for a in vol_raw["articles"]:

@@ -54,9 +54,9 @@
 
 ## 本地构建与电子书导出
 
-本仓库 `main` 分支仅保存轻量源码、目录修正配置与精编数据（约 11 MB），不包含原书扫描 PDF、3,634 张原页扫描图及 42 本成品电子书；`gh-pages` 分支发布不含扫描页的轻量静态 Web 阅读器（约 87 MB）。
+本仓库 `main` 分支仅保存轻量源码、目录修正配置与精编数据（约 12 MB），不包含原书扫描 PDF、3,634 张原页扫描图及 42 本成品电子书；`gh-pages` 分支发布不含扫描页的轻量静态 Web 阅读器（约 84 MB）。
 
-如需在本地重建完整离线阅读器（含原页对照）或导出 EPUB 3 / PDF：
+如需在本地重建完整离线阅读器（含原页对照）或导出 EPUB 3 / PDF（需本机已安装 `poppler` 提供 `pdftoppm`/`pdfinfo`；导出 PDF 另需 Chrome / Chromium）：
 
 ```bash
 # 1. 创建 Python 虚拟环境并安装依赖
@@ -66,7 +66,7 @@ python3 -m venv .venv
 # 2. 拉取上游底本、插图与原书 PDF（保存至 source/，已加入 .gitignore）
 .venv/bin/python scripts/pipeline.py fetch --all-illus --all-pdfs
 
-# 3. 构建标准化 14 册底座并合并全部精编数据，生成离线 Web 数据包
+# 3. 构建标准化 14 册底座（含从 PDF 自动补裁 82 张插图）并生成离线 Web 数据包
 .venv/bin/python scripts/pipeline.py prepare-base
 .venv/bin/python scripts/pipeline.py build --no-merge
 
@@ -83,7 +83,8 @@ python3 -m http.server 8765 --directory web
 # 7. （可选）导出不含扫描页的公开静态 Web 包（用于 GitHub Pages）
 .venv/bin/python scripts/pipeline.py export-public-web
 
-# 8. 运行自动化验收测试
+# 8. 运行全套精编校验与自动化验收测试（未运行第 4/6 步也可直接通过）
+.venv/bin/python scripts/pipeline.py validate --all
 .venv/bin/pytest -v
 ```
 
@@ -94,10 +95,10 @@ python3 -m http.server 8765 --directory web
 | 路径 | 说明 |
 | --- | --- |
 | `web/index.html`、`web/assets/` | 纯静态 Web 阅读器前端源码（HTML / CSS / JS）与 14 册封面 |
-| `enrichments/*.json` | 全套 14 册 1,919 篇现代化精编结构化数据（导读、跨卷互链、当代科学、少儿版、校勘与图注） |
-| `overrides/*.json` | 对照 1980 原书印刷目录整理的声明式目录与漏篇修复配置 |
-| `scripts/` | 拉取、校验、拼音注音、数据集构建、扫描渲染、PDF/EPUB 导出与公开 Web 打包工具 |
-| `tests/test_swhy.py` | 拼音对齐、1980 正字法防误改、数据完整性、Web/EPUB/PDF 自动化验收测试 |
+| `enrichments/*.json` | 全套 14 册 1,919 篇现代化精编结构化数据（导读、跨卷互链含目标标题、当代科学、少儿版、校勘与图注） |
+| `overrides/*.json` | 对照 1980 原书印刷目录整理的声明式目录、漏篇恢复与补裁插图配置 |
+| `scripts/` | 拉取、逐段/互链/移段校验、目录编号迁移、拼音注音、数据集构建、扫描渲染、PDF/EPUB 导出与公开 Web 打包工具 |
+| `tests/test_swhy.py` | 拼音对齐、1980 正字法防误改、Colab 匹配与重映射、数据完整性、Web/EPUB/PDF 自动化验收测试 |
 | `source/`、`web/scans/`、`dist/`、`work/` | 本地拉取与生成的底本、扫描页和电子书产物（均已加入 `.gitignore`，不入库） |
 
 ---

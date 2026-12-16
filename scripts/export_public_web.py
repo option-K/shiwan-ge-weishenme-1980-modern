@@ -13,11 +13,13 @@ from __future__ import annotations
 import argparse
 import json
 import shutil
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SRC = ROOT / "web"
 DEFAULT_OUT = ROOT / "dist" / "public-web"
+PROTECTED_DIRS = ("scripts", "enrichments", "overrides", "tests", "source", "work", "web")
 
 
 def _ignore_junk(_dir: str, names: list[str]) -> set[str]:
@@ -50,41 +52,70 @@ def _rewrite_vol_js(path: Path) -> None:
     )
 
 
+def _validate_paths(src: Path, out: Path) -> tuple[Path, Path]:
+    src_res = src.resolve()
+    out_res = out.resolve()
+    root_res = ROOT.resolve()
+
+    if out_res == root_res or out_res in root_res.parents:
+        raise ValueError(f"Refusing to export over repository root or ancestor directory: {out_res}")
+    if out_res == src_res or out_res in src_res.parents or src_res in out_res.parents:
+        raise ValueError(f"Refusing to export into/over source web directory ({src_res}): {out_res}")
+    for name in PROTECTED_DIRS:
+        prot = (root_res / name).resolve()
+        if out_res == prot or prot in out_res.parents or out_res in prot.parents:
+            raise ValueError(f"Refusing to export into protected directory ({prot}): {out_res}")
+    return src_res, out_res
+
+
 def export_public_web(src: Path = DEFAULT_SRC, out: Path = DEFAULT_OUT) -> dict:
-    if not (src / "index.html").exists():
-        raise FileNotFoundError(f"Missing {src / 'index.html'}")
-    if not (src / "data" / "manifest.js").exists():
-        raise FileNotFoundError(f"Missing {src / 'data' / 'manifest.js'}. Run build_dataset.py first.")
+    src_res, out_res = _validate_paths(src, out)
+    if not (src_res / "index.html").exists():
+        raise FileNotFoundError(f"Missing {src_res / 'index.html'}")
+    if not (src_res / "data" / "manifest.js").exists():
+        raise FileNotFoundError(f"Missing {src_res / 'data' / 'manifest.js'}. Run build_dataset.py first.")
 
-    if out.exists():
-        shutil.rmtree(out)
-    out.mkdir(parents=True, exist_ok=True)
+    out_res.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=f".{out_res.name}.staging.", dir=str(out_res.parent)) as td:
+        stage = Path(td) / "bundle"
+        stage.mkdir(parents=True, exist_ok=True)
 
-    shutil.copy2(src / "index.html", out / "index.html")
-    shutil.copytree(src / "assets", out / "assets", ignore=_ignore_junk)
-    shutil.copytree(src / "data", out / "data", ignore=_ignore_junk)
+        shutil.copy2(src_res / "index.html", stage / "index.html")
+        shutil.copytree(src_res / "assets", stage / "assets", ignore=_ignore_junk)
+        shutil.copytree(src_res / "data", stage / "data", ignore=_ignore_junk)
 
-    # Explicitly ensure scans never sneak in
-    scans_dir = out / "scans"
-    if scans_dir.exists():
-        shutil.rmtree(scans_dir)
+        # Explicitly ensure scans never sneak in
+        scans_dir = stage / "scans"
+        if scans_dir.exists():
+            shutil.rmtree(scans_dir)
 
-    manifest = _rewrite_manifest_js(out / "data" / "manifest.js")
-    for vol_js in sorted((out / "data" / "vols").glob("*.js")):
-        _rewrite_vol_js(vol_js)
+        manifest = _rewrite_manifest_js(stage / "data" / "manifest.js")
+        for vol_js in sorted((stage / "data" / "vols").glob("*.js")):
+            _rewrite_vol_js(vol_js)
 
-    # Disable Jekyll processing on GitHub Pages
-    (out / ".nojekyll").write_text("", encoding="utf-8")
+        # Disable Jekyll processing on GitHub Pages
+        (stage / ".nojekyll").write_text("", encoding="utf-8")
 
-    files = [p for p in out.rglob("*") if p.is_file()]
-    total_bytes = sum(p.stat().st_size for p in files)
-    largest = max(files, key=lambda p: p.stat().st_size)
+        files = [p for p in stage.rglob("*") if p.is_file()]
+        total_bytes = sum(p.stat().st_size for p in files)
+        largest = max(files, key=lambda p: p.stat().st_size)
+        largest_rel = str(largest.relative_to(stage))
+        largest_mb = round(largest.stat().st_size / 1024 / 1024, 2)
+
+        backup: Path | None = None
+        if out_res.exists():
+            backup = Path(td) / "prev_out"
+            shutil.move(str(out_res), str(backup))
+        shutil.move(str(stage), str(out_res))
+        if backup is not None and backup.exists():
+            shutil.rmtree(backup)
+
     return {
-        "out": str(out),
+        "out": str(out_res),
         "files": len(files),
         "total_mb": round(total_bytes / 1024 / 1024, 2),
-        "largest_file": str(largest.relative_to(out)),
-        "largest_mb": round(largest.stat().st_size / 1024 / 1024, 2),
+        "largest_file": largest_rel,
+        "largest_mb": largest_mb,
         "volumes": len(manifest.get("volumes", [])),
         "enriched_articles": manifest.get("stats", {}).get("enriched_articles", 0),
     }
