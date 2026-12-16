@@ -13,13 +13,29 @@ from __future__ import annotations
 import argparse
 import json
 import shutil
+import sys
 import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SRC = ROOT / "web"
 DEFAULT_OUT = ROOT / "dist" / "public-web"
-PROTECTED_DIRS = ("scripts", "enrichments", "overrides", "tests", "source", "work", "web")
+MARKER_FILE = ".swhy-public-web"
+MARKER_PREFIX = "swhy-1980 public-web export"
+MARKER_CONTENT = f"{MARKER_PREFIX}\n"
+PROTECTED_DIRS = (
+    "scripts",
+    "enrichments",
+    "overrides",
+    "tests",
+    "source",
+    "work",
+    "web",
+    "dist/epub",
+    "dist/pdf",
+    ".git",
+    ".venv",
+)
 
 
 def _ignore_junk(_dir: str, names: list[str]) -> set[str]:
@@ -52,19 +68,47 @@ def _rewrite_vol_js(path: Path) -> None:
     )
 
 
+def _has_export_marker(directory: Path) -> bool:
+    marker = directory / MARKER_FILE
+    if marker.is_symlink() or not marker.is_file():
+        return False
+    try:
+        return marker.read_text(encoding="utf-8").startswith(MARKER_PREFIX)
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
 def _validate_paths(src: Path, out: Path) -> tuple[Path, Path]:
-    src_res = src.resolve()
-    out_res = out.resolve()
+    src_expanded = src.expanduser()
+    out_expanded = out.expanduser()
+    if out_expanded.is_symlink():
+        raise ValueError(f"Refusing to export to symlink path: {out_expanded}")
+
+    src_res = src_expanded.resolve()
+    out_res = out_expanded.resolve()
     root_res = ROOT.resolve()
+    dist_res = (root_res / "dist").resolve()
 
     if out_res == root_res or out_res in root_res.parents:
         raise ValueError(f"Refusing to export over repository root or ancestor directory: {out_res}")
+    if out_res == dist_res:
+        raise ValueError(
+            f"Refusing to export over dist container directory (use a subdirectory like {DEFAULT_OUT}): {out_res}"
+        )
     if out_res == src_res or out_res in src_res.parents or src_res in out_res.parents:
         raise ValueError(f"Refusing to export into/over source web directory ({src_res}): {out_res}")
     for name in PROTECTED_DIRS:
         prot = (root_res / name).resolve()
         if out_res == prot or prot in out_res.parents or out_res in prot.parents:
             raise ValueError(f"Refusing to export into protected directory ({prot}): {out_res}")
+
+    if out_res.exists() or out_res.is_symlink():
+        if not out_res.is_dir():
+            raise ValueError(f"Refusing to export over existing non-directory path: {out_res}")
+        if not _has_export_marker(out_res):
+            raise ValueError(
+                f"Refusing to export into existing directory without {MARKER_FILE} marker: {out_res}"
+            )
     return src_res, out_res
 
 
@@ -93,8 +137,9 @@ def export_public_web(src: Path = DEFAULT_SRC, out: Path = DEFAULT_OUT) -> dict:
         for vol_js in sorted((stage / "data" / "vols").glob("*.js")):
             _rewrite_vol_js(vol_js)
 
-        # Disable Jekyll processing on GitHub Pages
+        # Disable Jekyll processing on GitHub Pages and mark directory as managed by this exporter
         (stage / ".nojekyll").write_text("", encoding="utf-8")
+        (stage / MARKER_FILE).write_text(MARKER_CONTENT, encoding="utf-8")
 
         files = [p for p in stage.rglob("*") if p.is_file()]
         total_bytes = sum(p.stat().st_size for p in files)
@@ -126,7 +171,11 @@ def main() -> int:
     ap.add_argument("--src", type=Path, default=DEFAULT_SRC, help="Source web directory (default: web/)")
     ap.add_argument("--out", type=Path, default=DEFAULT_OUT, help="Output directory (default: dist/public-web)")
     args = ap.parse_args()
-    info = export_public_web(args.src, args.out)
+    try:
+        info = export_public_web(args.src, args.out)
+    except (ValueError, FileNotFoundError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
     print(
         f"Exported public Web bundle -> {info['out']} "
         f"({info['files']} files, {info['total_mb']} MB, "

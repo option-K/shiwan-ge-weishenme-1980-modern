@@ -559,10 +559,19 @@ def test_pdf_exports_valid():
         assert "十万个为什么" in sample_text
 
 
-def test_public_web_export_and_guards(tmp_path: Path):
+def test_public_web_export_and_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Public Web bundle must exclude scans/source/dist/work, mark public_web=True, and guard dangerous --out paths."""
     # Path guard regressions must reject unsafe targets before deleting anything
-    for unsafe in [ROOT / "web", ROOT, ROOT / "scripts", ROOT / "web" / "assets"]:
+    for unsafe in [
+        ROOT / "web",
+        ROOT,
+        ROOT.parent,
+        ROOT / "scripts",
+        ROOT / "web" / "assets",
+        ROOT / "dist",
+        ROOT / "dist" / "epub",
+        ROOT / "dist" / "pdf",
+    ]:
         with pytest.raises(ValueError, match="Refusing to export"):
             export_public_web.export_public_web(ROOT / "web", unsafe)
     with pytest.raises(ValueError, match="Refusing to export"):
@@ -591,6 +600,44 @@ def test_public_web_export_and_guards(tmp_path: Path):
     else:
         expected_vols = 14
 
+    # Existing unmarked directories, regular files, symlinks, and bogus markers must be refused untouched
+    empty_dir = tmp_path / "existing_empty"
+    empty_dir.mkdir()
+    with pytest.raises(ValueError, match="Refusing to export"):
+        export_public_web.export_public_web(web_src, empty_dir)
+    assert empty_dir.exists()
+
+    desktop_dir = tmp_path / "Desktop"
+    desktop_dir.mkdir()
+    keep_file = desktop_dir / "important.txt"
+    keep_file.write_text("keep-me", encoding="utf-8")
+    with pytest.raises(ValueError, match="Refusing to export"):
+        export_public_web.export_public_web(web_src, desktop_dir)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    with pytest.raises(ValueError, match="Refusing to export"):
+        export_public_web.export_public_web(web_src, Path("~/Desktop"))
+    assert keep_file.read_text(encoding="utf-8") == "keep-me"
+
+    regular_file = tmp_path / "not_a_dir.txt"
+    regular_file.write_text("keep-file", encoding="utf-8")
+    with pytest.raises(ValueError, match="Refusing to export"):
+        export_public_web.export_public_web(web_src, regular_file)
+    assert regular_file.read_text(encoding="utf-8") == "keep-file"
+
+    fake_marked = tmp_path / "fake_marked"
+    fake_marked.mkdir()
+    (fake_marked / export_public_web.MARKER_FILE).write_text("wrong-marker", encoding="utf-8")
+    with pytest.raises(ValueError, match="Refusing to export"):
+        export_public_web.export_public_web(web_src, fake_marked)
+
+    symlink_marker_dir = tmp_path / "symlink_marker"
+    symlink_marker_dir.mkdir()
+    real_marker = tmp_path / "real_marker.txt"
+    real_marker.write_text(export_public_web.MARKER_CONTENT, encoding="utf-8")
+    (symlink_marker_dir / export_public_web.MARKER_FILE).symlink_to(real_marker)
+    with pytest.raises(ValueError, match="Refusing to export"):
+        export_public_web.export_public_web(web_src, symlink_marker_dir)
+
     before_local_m = (web_src / "data" / "manifest.js").read_text(encoding="utf-8")
     out_dir = tmp_path / "public-web"
     info = export_public_web.export_public_web(web_src, out_dir)
@@ -599,7 +646,27 @@ def test_public_web_export_and_guards(tmp_path: Path):
     for forbidden in ["scans", "source", "dist", "work"]:
         assert not (out_dir / forbidden).exists()
     assert (out_dir / ".nojekyll").exists()
+    assert (out_dir / export_public_web.MARKER_FILE).is_file()
     assert (out_dir / "index.html").exists()
+
+    # Symlink pointing even to a validly marked directory must be refused
+    out_symlink = tmp_path / "public-web-link"
+    out_symlink.symlink_to(out_dir)
+    with pytest.raises(ValueError, match="Refusing to export"):
+        export_public_web.export_public_web(web_src, out_symlink)
+    assert (out_dir / "index.html").exists()
+
+    # Re-exporting over an existing marked directory is allowed and cleans stale files
+    stale = out_dir / "stale_old_file.txt"
+    stale.write_text("stale", encoding="utf-8")
+    info2 = export_public_web.export_public_web(web_src, out_dir)
+    assert info2["volumes"] == expected_vols
+    assert not stale.exists()
+    assert (out_dir / export_public_web.MARKER_FILE).is_file()
+
+    # CLI must return non-zero and refuse --out dist cleanly
+    monkeypatch.setattr(sys, "argv", ["export_public_web.py", "--src", str(web_src), "--out", str(ROOT / "dist")])
+    assert export_public_web.main() == 1
 
     m_raw = (out_dir / "data" / "manifest.js").read_text(encoding="utf-8")
     assert "/Users/" not in m_raw
