@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="paper" data-size="md">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>十万个为什么 · 1980 年版现代电子典藏</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='6' fill='%231b5e3f'/><text x='16' y='23' text-anchor='middle' font-size='18' fill='%23faf6ee' font-family='serif'>问</text></svg>">
+<link rel="stylesheet" href="assets/reader.css">
+</head>
+<body>
+<div id="app" class="app-shell">
+  <!-- Top Toolbar -->
+  <header class="topbar" role="banner">
+    <div class="topbar-left">
+      <button class="brand-btn" id="btn-shelf" title="查看全套 14 册 1980 原版书架">
+        <svg class="brand-icon" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M4 5.5C6.5 4.2 9.5 4.2 12 5.8c2.5-1.6 5.5-1.6 8-.3v13.2c-2.5-1.2-5.5-1.2-8 .4-2.5-1.6-5.5-1.6-8-.4V5.5z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+          <path d="M12 5.8v13.3" fill="none" stroke="currentColor" stroke-width="1.6"/>
+        </svg>
+        <span class="brand-title">十万个为什么</span>
+      </button>
+      <span class="topbar-divider" aria-hidden="true"></span>
+      <div class="vol-picker-wrap">
+        <select id="vol-select" class="vol-select" aria-label="选择分册"></select>
+      </div>
+      <button class="tool-btn" id="btn-toc" aria-pressed="true" title="展开/收起目录 (T)">
+        <span class="icon-hamb" aria-hidden="true">☰</span> 目录
+      </button>
+    </div>
+
+    <div class="topbar-right">
+      <button class="tool-btn" id="btn-pinyin" aria-pressed="false" title="切换逐字汉语拼音 (P)">拼音</button>
+      <div class="seg-group" role="group" aria-label="字号调节">
+        <button class="seg-btn" data-size="sm" title="标准字号">小</button>
+        <button class="seg-btn active" data-size="md" title="舒适字号">中</button>
+        <button class="seg-btn" data-size="lg" title="大字号">大</button>
+      </div>
+      <button class="tool-btn active" id="btn-notes" aria-pressed="true" title="切换导读与当代科学进展层级">注记:分层</button>
+      <button class="tool-btn" id="btn-kids" aria-pressed="false" title="切换到低龄少儿精编版 (K)">少儿版</button>
+      <button class="tool-btn" id="btn-scan" aria-pressed="false" title="对照 1980 原书扫描页 (S)">原页对照</button>
+      <button class="tool-btn hide-sm" id="btn-theme" title="切换背景主题（米白纸感 / 纯白 / 夜间）">纸感</button>
+      <button class="tool-btn hide-sm" id="btn-print" title="打印或另存当前篇目为 PDF">打印本篇</button>
+      <button class="tool-btn hide-sm" id="btn-share" title="复制当前篇目定位链接">分享</button>
+    </div>
+  </header>
+
+  <!-- Main Workspace -->
+  <div class="workspace" id="workspace">
+    <!-- Left Sidebar Drawer -->
+    <aside class="sidebar" id="sidebar" aria-label="分册目录">
+      <div class="side-search-box">
+        <div class="search-input-wrap">
+          <svg class="search-icon" viewBox="0 0 20 20" aria-hidden="true"><circle cx="9" cy="9" r="5.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M13.5 13.5L17 17" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+          <input id="search-input" type="search" placeholder="搜索本册题目、概念和全文" autocomplete="off">
+        </div>
+        <div class="search-scope-row">
+          <button class="scope-tab active" data-scope="vol">本册</button>
+          <button class="scope-tab" data-scope="all">全套14册 (1919篇)</button>
+        </div>
+      </div>
+
+      <div class="filter-pills" id="filter-pills">
+        <button class="pill active" data-filter="all">全部</button>
+        <button class="pill" data-filter="kid">低龄友好</button>
+        <button class="pill" data-filter="revised">认知更新</button>
+        <button class="pill" data-filter="bookmark">书签</button>
+      </div>
+
+      <div class="toc-meta">
+        <span id="toc-count">144 篇</span>
+        <div class="toc-meta-actions">
+          <button class="text-link" id="btn-jump-current">当前篇目</button>
+          <button class="text-link" id="btn-open-shelf-side">书架</button>
+        </div>
+      </div>
+
+      <nav class="toc-list" id="toc-list" aria-label="篇目列表"></nav>
+
+      <div class="side-footer">
+        <div class="progress-row">
+          <span id="read-progress-label">本册已读 0 / 144</span>
+          <span id="read-progress-pct">0%</span>
+        </div>
+        <div class="progress-track"><div class="progress-fill" id="read-progress-fill"></div></div>
+      </div>
+    </aside>
+
+    <!-- Reading Canvas + Optional Scan Split Pane -->
+    <main class="reader-stage" id="reader-stage">
+      <div class="reader-scroll" id="reader-scroll">
+        <div class="return-crumb hidden" id="return-crumb">
+          <button class="crumb-btn" id="btn-return-prev">← 返回刚才阅读的篇目</button>
+        </div>
+
+        <article class="paper-sheet" id="paper-sheet" aria-live="polite">
+          <!-- Article Subheader -->
+          <div class="sheet-bar">
+            <div class="sheet-bar-title" id="bar-title">加载中…</div>
+            <div class="sheet-bar-nav">
+              <button class="nav-chip" id="btn-prev" title="上一篇 (←)">上一篇</button>
+              <span class="page-counter">
+                <input id="page-input" class="page-box" type="text" inputmode="numeric" aria-label="原书页码" title="输入原书页码回车跳转">
+                <span class="page-total" id="page-total">/ 249</span>
+              </span>
+              <button class="nav-chip" id="btn-next" title="下一篇 (→)">下一篇</button>
+            </div>
+          </div>
+
+          <!-- Dynamic Article Body Container -->
+          <div id="article-content" class="article-content">
+            <div class="loading-state">正在加载 1980 年版《十万个为什么》…</div>
+          </div>
+
+          <!-- Bottom Navigation -->
+          <footer class="sheet-footer" id="sheet-footer"></footer>
+        </article>
+      </div>
+
+      <!-- Original 1980 Scan Side-by-Side Drawer -->
+      <aside class="scan-pane hidden" id="scan-pane" aria-label="1980 原书扫描页对照">
+        <div class="scan-header">
+          <div class="scan-title-group">
+            <strong>1980 原书扫描对照</strong>
+            <span id="scan-page-label" class="scan-sub">第 42 页</span>
+          </div>
+          <div class="scan-controls">
+            <button class="nav-chip" id="btn-scan-prev" title="上一扫描页">‹</button>
+            <button class="nav-chip" id="btn-scan-next" title="下一扫描页">›</button>
+            <a class="nav-chip" id="btn-scan-pdf" target="_blank" rel="noopener" title="打开原 PDF">PDF ↗</a>
+            <button class="nav-chip" id="btn-scan-close" title="关闭对照">✕</button>
+          </div>
+        </div>
+        <div class="scan-body" id="scan-body"></div>
+      </aside>
+    </main>
+  </div>
+</div>
+
+<!-- 1980 14-Volume Bookshelf Modal -->
+<div class="modal-backdrop hidden" id="shelf-modal" role="dialog" aria-modal="true" aria-label="1980 年版全套 14 册书架">
+  <div class="modal-card shelf-card">
+    <div class="modal-head">
+      <div>
+        <h2>《十万个为什么》1980 年版 · 全套 14 册书架</h2>
+        <p class="modal-sub" id="shelf-subtitle">上海少年儿童出版社 1980 第四版 · 全 14 册共 1,919 篇 · 已完成全套现代典藏精编</p>
+      </div>
+      <button class="icon-close" id="btn-shelf-close" aria-label="关闭书架">✕</button>
+    </div>
+    <div class="shelf-grid" id="shelf-grid"></div>
+  </div>
+</div>
+
+<!-- Illustration Lightbox -->
+<div class="modal-backdrop hidden" id="lightbox-modal" role="dialog" aria-modal="true" aria-label="插图放大预览">
+  <div class="lightbox-inner">
+    <button class="icon-close lightbox-close" id="btn-lightbox-close" aria-label="关闭预览">✕</button>
+    <img id="lightbox-img" alt="">
+    <p id="lightbox-caption"></p>
+  </div>
+</div>
+
+<!-- Toast -->
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<!-- Offline-safe JS Data Bundles (works under file:// and http://) -->
+<script src="data/manifest.js"></script>
+<script src="data/catalog.js"></script>
+<script src="data/search_index.js"></script>
+<script src="assets/reader.js"></script>
+</body>
+</html>

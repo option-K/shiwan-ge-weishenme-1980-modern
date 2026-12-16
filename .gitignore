@@ -1,0 +1,22 @@
+# Python & local environment
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Downloaded upstream raw assets (reproducible via scripts/fetch_upstream.py)
+source/pdfs/
+source/upstream/
+source/scans/
+
+# Generated web data bundles & illustration copies (rebuilt via scripts/pipeline.py build-web)
+web/data/
+web/assets/illus/
+web/scans/
+
+# Generated book exports (rebuilt via scripts/export_pdf.py and scripts/export_epub.py)
+dist/
+
+# Working batch files
+work/
+.DS_Store
